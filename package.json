@@ -1,0 +1,15 @@
+{
+  "name": "solswap-mini-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Backend proxy for SolSwap Mini Jupiter Swap API V2",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "cors": "^2.8.5",
+    "helmet": "^8.1.0"
+  }
+}
