@@ -10,8 +10,6 @@ const rateLimit = require("express-rate-limit");
 const app = express();
 
 app.disable("x-powered-by");
-
-// Render-এর reverse proxy-র পেছনে সঠিক client IP শনাক্ত করতে
 app.set("trust proxy", 1);
 
 app.use(
@@ -20,17 +18,36 @@ app.use(
   })
 );
 
-// Environment variables
+// ------------------------------------
+// ENVIRONMENT VARIABLES
+// ------------------------------------
+
 const PORT = process.env.PORT || 3000;
+
 const JUPITER_API_KEY = process.env.JUPITER_API_KEY;
 const REFERRAL_ACCOUNT = process.env.JUPITER_REFERRAL_ACCOUNT;
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL;
 
 const JUPITER_BASE = "https://api.jup.ag/swap/v2";
+
 const REFERRAL_FEE_BPS = 50;
 const REQUEST_TIMEOUT = 15000;
 
-// Allowed frontend origins
+const TOKEN_PROGRAM =
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+const TOKEN_2022_PROGRAM =
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+const VALID_TOKEN_PROGRAMS = new Set([
+  TOKEN_PROGRAM,
+  TOKEN_2022_PROGRAM
+]);
+
+// ------------------------------------
+// CORS
+// ------------------------------------
+
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
   .split(",")
   .map(x => x.trim())
@@ -48,13 +65,15 @@ app.use(cors({
   allowedHeaders: ["Content-Type"]
 }));
 
-// Limit incoming JSON size
 app.use(express.json({
   limit: "600kb",
   strict: true
 }));
 
-// Startup configuration checks
+// ------------------------------------
+// STARTUP CHECKS
+// ------------------------------------
+
 if (!JUPITER_API_KEY) {
   console.error("Missing JUPITER_API_KEY");
 }
@@ -64,10 +83,13 @@ if (!REFERRAL_ACCOUNT) {
 }
 
 if (!SOLANA_RPC_URL) {
-  console.warn("SOLANA_RPC_URL is not configured. Balance proxy will be unavailable.");
+  console.warn("SOLANA_RPC_URL is not configured.");
 }
 
-// Rate limiters
+// ------------------------------------
+// RATE LIMITERS
+// ------------------------------------
+
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 30,
@@ -105,14 +127,28 @@ const balanceLimiter = rateLimit({
   }
 });
 
+const mintLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: "Too many mint requests. Please wait."
+  }
+});
+
 app.use("/api/", generalLimiter);
 
-// Base58 public key validation
+// ------------------------------------
+// VALIDATION HELPERS
+// ------------------------------------
+
 function validPublicKey(value) {
   if (typeof value !== "string") return false;
   if (value.length < 32 || value.length > 44) return false;
 
-  const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  const alphabet =
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
   let number = 0n;
 
@@ -131,7 +167,6 @@ function validPublicKey(value) {
     bytes++;
   }
 
-  // Leading '1' characters represent zero bytes.
   for (const char of value) {
     if (char !== "1") break;
     bytes++;
@@ -159,6 +194,10 @@ function safeErrorMessage(data, fallback) {
   return fallback;
 }
 
+// ------------------------------------
+// UPSTREAM JSON REQUEST
+// ------------------------------------
+
 async function fetchJson(url, options = {}) {
   const response = await fetch(url, {
     ...options,
@@ -183,7 +222,93 @@ async function fetchJson(url, options = {}) {
 }
 
 // ------------------------------------
-// Jupiter ORDER / QUOTE
+// SOLANA RPC HELPER
+// ------------------------------------
+
+async function rpcCall(method, params) {
+  if (!SOLANA_RPC_URL) {
+    throw new Error("Solana RPC is not configured.");
+  }
+
+  const result = await fetchJson(SOLANA_RPC_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: "solswap-mini",
+      method,
+      params
+    })
+  });
+
+  if (!result.ok || result.data.error) {
+    throw new Error("Solana RPC request failed.");
+  }
+
+  if (!result.data.result) {
+    throw new Error("Invalid Solana RPC result.");
+  }
+
+  return result.data.result;
+}
+
+// ------------------------------------
+// TOKEN MINT VERIFICATION
+// ------------------------------------
+
+async function getMintDetails(mint) {
+  const result = await rpcCall(
+    "getAccountInfo",
+    [
+      mint,
+      {
+        encoding: "jsonParsed",
+        commitment: "confirmed"
+      }
+    ]
+  );
+
+  const account = result.value;
+
+  if (!account) {
+    throw new Error("Token mint account not found.");
+  }
+
+  const program = account.owner;
+
+  if (!VALID_TOKEN_PROGRAMS.has(program)) {
+    throw new Error("Unsupported token program.");
+  }
+
+  const parsed = account.data?.parsed;
+
+  if (!parsed || parsed.type !== "mint") {
+    throw new Error("Address is not a valid token mint.");
+  }
+
+  const decimals = parsed.info?.decimals;
+
+  if (
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > 18
+  ) {
+    throw new Error("Invalid token decimals.");
+  }
+
+  return {
+    mint,
+    decimals,
+    tokenProgram: program,
+    supply: parsed.info?.supply || null,
+    initialized: parsed.info?.isInitialized === true
+  };
+}
+
+// ------------------------------------
+// JUPITER ORDER / QUOTE
 // ------------------------------------
 
 app.post("/api/order", orderLimiter, async (req, res) => {
@@ -275,7 +400,7 @@ app.post("/api/order", orderLimiter, async (req, res) => {
 });
 
 // ------------------------------------
-// Jupiter EXECUTE
+// JUPITER EXECUTE
 // ------------------------------------
 
 app.post("/api/execute", executeLimiter, async (req, res) => {
@@ -343,8 +468,8 @@ app.post("/api/execute", executeLimiter, async (req, res) => {
       });
     }
 
-    // Preserve Jupiter's response, including Success/Failed status.
-    // A Success response alone is not independent proof of referral fee receipt.
+    // Jupiter response is preserved.
+    // This is not independent proof of referral fee receipt.
     return res.json(result.data);
 
   } catch (err) {
@@ -357,17 +482,41 @@ app.post("/api/execute", executeLimiter, async (req, res) => {
 });
 
 // ------------------------------------
-// SOLANA RPC BALANCE PROXY
+// TOKEN MINT API
+// ------------------------------------
+
+app.post("/api/mint", mintLimiter, async (req, res) => {
+  try {
+    const { mint } = req.body || {};
+
+    if (!validPublicKey(mint)) {
+      return res.status(400).json({
+        error: "Invalid token mint address."
+      });
+    }
+
+    const details = await getMintDetails(mint);
+
+    return res.json({
+      ok: true,
+      ...details
+    });
+
+  } catch (err) {
+    console.error("Mint verification error:", err.message);
+
+    return res.status(502).json({
+      error: "Unable to verify token mint through RPC."
+    });
+  }
+});
+
+// ------------------------------------
+// SOLANA RPC BALANCE API
 // ------------------------------------
 
 app.post("/api/balance", balanceLimiter, async (req, res) => {
   try {
-    if (!SOLANA_RPC_URL) {
-      return res.status(503).json({
-        error: "Solana RPC is not configured."
-      });
-    }
-
     const { owner, mint } = req.body || {};
 
     if (!validPublicKey(owner)) {
@@ -382,62 +531,89 @@ app.post("/api/balance", balanceLimiter, async (req, res) => {
       });
     }
 
-    const rpcCall = async (method, params) => {
-      const result = await fetchJson(SOLANA_RPC_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: "solswap-mini",
-          method,
-          params
-        })
-      });
-
-      if (!result.ok || result.data.error) {
-        throw new Error("Solana RPC request failed.");
-      }
-
-      return result.data.result;
-    };
-
+    // Get SOL balance.
     const solResult = await rpcCall(
       "getBalance",
-      [owner, { commitment: "confirmed" }]
+      [
+        owner,
+        { commitment: "confirmed" }
+      ]
     );
 
+    const solLamports = solResult.value;
+
+    if (
+      !Number.isSafeInteger(solLamports) ||
+      solLamports < 0
+    ) {
+      throw new Error("Invalid SOL balance response.");
+    }
+
     let tokenAccounts = [];
+    let tokenAmount = "0";
+    let mintDetails = null;
 
     if (mint) {
+      // Verify mint before reading token accounts.
+      mintDetails = await getMintDetails(mint);
+
       const tokenResult = await rpcCall(
         "getTokenAccountsByOwner",
         [
           owner,
           { mint },
-          { encoding: "jsonParsed", commitment: "confirmed" }
+          {
+            encoding: "jsonParsed",
+            commitment: "confirmed"
+          }
         ]
       );
+
+      let total = 0n;
 
       tokenAccounts = (tokenResult.value || []).map(account => {
         const info =
           account.account?.data?.parsed?.info;
 
+        const rawAmount =
+          info?.tokenAmount?.amount || "0";
+
+        if (!/^[0-9]+$/.test(rawAmount)) {
+          throw new Error("Invalid token account amount.");
+        }
+
+        total += BigInt(rawAmount);
+
         return {
           address: account.pubkey,
-          amount: info?.tokenAmount?.amount || "0",
+          amount: rawAmount,
           decimals: info?.tokenAmount?.decimals ?? null,
           uiAmount: info?.tokenAmount?.uiAmount ?? null
         };
       });
+
+      tokenAmount = total.toString();
     }
 
     return res.json({
       ok: true,
       owner,
-      solLamports: solResult.value,
-      sol: solResult.value / 1_000_000_000,
+
+      solLamports,
+      sol: solLamports / 1_000_000_000,
+
+      mint: mint || null,
+
+      mintDecimals: mintDetails
+        ? mintDetails.decimals
+        : null,
+
+      tokenProgram: mintDetails
+        ? mintDetails.tokenProgram
+        : null,
+
+      tokenAmount,
+
       tokenAccounts
     });
 
@@ -487,6 +663,10 @@ app.use((err, _req, res, _next) => {
     error: "Internal server error."
   });
 });
+
+// ------------------------------------
+// START SERVER
+// ------------------------------------
 
 app.listen(PORT, () => {
   console.log(`SolSwap Mini API listening on ${PORT}`);
